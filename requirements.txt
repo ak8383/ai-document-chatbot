@@ -3,3 +3,7 @@ pymupdf
 python-pptx
 pytesseract
 Pillow
+groq
+sentence-transformers
+faiss-cpu
+numpy
