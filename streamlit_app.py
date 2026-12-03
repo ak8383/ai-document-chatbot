@@ -1,5 +1,5 @@
-import hashlib
 from io import BytesIO
+from pathlib import Path
 
 import faiss
 import fitz
@@ -25,8 +25,8 @@ st.set_page_config(
 
 st.title("🤖 AI Document Knowledge Assistant")
 st.write(
-    "Upload PDF and PowerPoint documents, build a searchable knowledge base, "
-    "and ask questions in Arabic or English."
+    "Ask questions in Arabic or English about the shared PDF and PowerPoint "
+    "documents stored in the application repository."
 )
 
 EMBEDDING_MODEL_NAME = "intfloat/multilingual-e5-small"
@@ -176,16 +176,15 @@ def extract_powerpoint(file_bytes, filename):
     return records
 
 
-def extract_document(uploaded_file):
-    """Choose the appropriate extraction method based on file extension."""
-    file_bytes = uploaded_file.getvalue()
-    filename = uploaded_file.name.lower()
+def extract_document(file_bytes, filename):
+    """Extract PDF or PowerPoint content from repository files."""
+    filename_lower = filename.lower()
 
-    if filename.endswith(".pdf"):
-        return extract_pdf(file_bytes, uploaded_file.name)
+    if filename_lower.endswith(".pdf"):
+        return extract_pdf(file_bytes, filename)
 
-    if filename.endswith(".pptx"):
-        return extract_powerpoint(file_bytes, uploaded_file.name)
+    if filename_lower.endswith(".pptx"):
+        return extract_powerpoint(file_bytes, filename)
 
     return []
 
@@ -374,113 +373,107 @@ if "processed_fingerprint" not in st.session_state:
 
 
 # ============================================================
-# 8. DOCUMENT UPLOAD AND KNOWLEDGE-BASE BUILDING
+# 8. AUTOMATIC DOCUMENT LOADING FROM THE REPOSITORY
 # ============================================================
 
-uploaded_files = st.file_uploader(
-    "Upload your documents",
-    type=["pdf", "pptx"],
-    accept_multiple_files=True,
-    help="Supported formats: PDF and PowerPoint (.pptx).",
-)
+DOCUMENTS_DIR = Path(__file__).resolve().parent / "documents"
 
-current_fingerprint = None
 
-if uploaded_files:
-    fingerprint_hash = hashlib.sha256()
+def get_repository_documents():
+    """Return PDF and PPTX files stored in the repository documents folder."""
+    if not DOCUMENTS_DIR.exists():
+        return []
 
-    for uploaded_file in uploaded_files:
-        fingerprint_hash.update(uploaded_file.name.encode("utf-8"))
-        fingerprint_hash.update(uploaded_file.getvalue())
+    return sorted(
+        [
+            path
+            for path in DOCUMENTS_DIR.iterdir()
+            if path.is_file() and path.suffix.lower() in (".pdf", ".pptx")
+        ],
+        key=lambda path: path.name.lower(),
+    )
 
-    current_fingerprint = fingerprint_hash.hexdigest()
 
-    st.caption(f"{len(uploaded_files)} document(s) selected.")
+@st.cache_resource(show_spinner="Building shared knowledge base...")
+def load_repository_knowledge_base(file_signature):
+    """Extract repository documents, create chunks, and build the FAISS index."""
+    all_records = []
 
-    if st.button("Build / Rebuild Knowledge Base", type="primary"):
-        all_records = []
+    for filename, _file_size, _modified_time in file_signature:
+        file_path = DOCUMENTS_DIR / filename
+        file_bytes = file_path.read_bytes()
+        extracted_records = extract_document(file_bytes, filename)
+        all_records.extend(extracted_records)
 
-        progress = st.progress(0)
-        status = st.empty()
+    if not all_records:
+        return None, []
 
-        for file_number, uploaded_file in enumerate(uploaded_files, start=1):
-            status.write(
-                f"Extracting {uploaded_file.name} "
-                f"({file_number}/{len(uploaded_files)})..."
-            )
+    chunks = split_into_chunks(all_records)
+    if not chunks:
+        return None, []
 
-            try:
-                extracted_records = extract_document(uploaded_file)
-                all_records.extend(extracted_records)
-            except Exception as error:
-                st.error(
-                    f"Could not process {uploaded_file.name}: {error}"
-                )
+    faiss_index = build_faiss_index(chunks)
+    return faiss_index, chunks
 
-            progress.progress(file_number / len(uploaded_files))
 
-        if not all_records:
-            st.error(
-                "No text could be extracted from the uploaded documents. "
-                "Check the files and OCR language installation."
+# Find the documents committed to the repository.
+document_files = get_repository_documents()
+
+st.divider()
+st.subheader("📚 Shared Document Library")
+
+if not document_files:
+    st.error(
+        "No PDF or PowerPoint documents were found. "
+        "Add your files to the repository's documents folder."
+    )
+    st.session_state.faiss_index = None
+    st.session_state.chunks = []
+else:
+    st.caption(f"{len(document_files)} shared document(s) available.")
+
+    with st.expander("View available documents"):
+        for document in document_files:
+            st.write(f"📄 {document.name}")
+
+    # Include filename, size, and modification time in the cache key.
+    # A changed file causes the shared knowledge base to be rebuilt.
+    file_signature = tuple(
+        (
+            document.name,
+            document.stat().st_size,
+            document.stat().st_mtime_ns,
+        )
+        for document in document_files
+    )
+
+    try:
+        faiss_index, chunks = load_repository_knowledge_base(file_signature)
+        st.session_state.faiss_index = faiss_index
+        st.session_state.chunks = chunks
+
+        if faiss_index is not None:
+            col1, col2 = st.columns(2)
+            col1.metric("Indexed text chunks", len(chunks))
+            col2.metric("Embedding model", "Multilingual E5 Small")
+            st.success(
+                "Shared knowledge base is ready. "
+                "You can now ask questions without uploading documents."
             )
         else:
-            chunks = split_into_chunks(all_records)
-
-            if not chunks:
-                st.error("Text was extracted, but no usable chunks were created.")
-            else:
-                with st.spinner(
-                    "Creating multilingual embeddings and FAISS index..."
-                ):
-                    try:
-                        faiss_index = build_faiss_index(chunks)
-
-                        st.session_state.chunks = chunks
-                        st.session_state.faiss_index = faiss_index
-                        st.session_state.processed_fingerprint = (
-                            current_fingerprint
-                        )
-                        st.session_state.chat_history = []
-
-                        status.empty()
-                        progress.empty()
-
-                        st.success(
-                            f"Knowledge base ready: "
-                            f"{len(all_records)} extracted sections and "
-                            f"{len(chunks)} text chunks."
-                        )
-
-                    except Exception as error:
-                        st.error(f"Could not build the vector index: {error}")
-
-# Warn if the selected files differ from the indexed files.
-if (
-    current_fingerprint
-    and st.session_state.processed_fingerprint
-    and current_fingerprint != st.session_state.processed_fingerprint
-):
-    st.warning(
-        "The selected documents have changed. Click "
-        "'Build / Rebuild Knowledge Base' to index the new selection."
-    )
+            st.error(
+                "No usable text was extracted from the repository documents. "
+                "Check the files and OCR configuration."
+            )
+    except Exception as error:
+        st.session_state.faiss_index = None
+        st.session_state.chunks = []
+        st.error(f"Could not load the shared knowledge base: {error}")
 
 
 # ============================================================
 # 9. KNOWLEDGE-BASE STATUS
 # ============================================================
-
-if st.session_state.faiss_index is not None:
-    st.divider()
-    st.subheader("📚 Knowledge Base")
-
-    col1, col2 = st.columns(2)
-    col1.metric("Indexed text chunks", len(st.session_state.chunks))
-    col2.metric("Embedding model", "Multilingual E5 Small")
-
-    st.success("Your documents are indexed and ready for questions.")
-
 
 # ============================================================
 # 10. RAG CHAT INTERFACE
@@ -491,8 +484,8 @@ st.subheader("💬 Ask your documents")
 
 if st.session_state.faiss_index is None:
     st.info(
-        "Upload one or more documents and build the knowledge base "
-        "before asking questions."
+        "The shared knowledge base is not available yet. "
+        "Please check that PDF or PPTX files are committed to the documents folder."
     )
 else:
     for message in st.session_state.chat_history:
@@ -508,7 +501,7 @@ else:
                         )
 
     question = st.chat_input(
-        "Ask a question about your uploaded documents..."
+        "Ask a question about the shared documents..."
     )
 
     if question:
