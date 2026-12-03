@@ -1,3 +1,5 @@
 streamlit
 pymupdf
 python-pptx
+pytesseract
+Pillow
