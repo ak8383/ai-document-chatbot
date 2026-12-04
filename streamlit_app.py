@@ -18,9 +18,13 @@ from sentence_transformers import SentenceTransformer
 # 1. STREAMLIT CONFIGURATION
 # ============================================================
 
+# Use the custom TK PLUS image as the browser favicon / app page icon.
+APP_ICON_PATH = Path(__file__).resolve().parent / "tkplus_app_icon.png"
+APP_ICON = Image.open(APP_ICON_PATH) if APP_ICON_PATH.is_file() else "📚"
+
 st.set_page_config(
-    page_title="مساعد المعرفة للتمكين الاقتصادي",
-    page_icon="📚",
+    page_title="مساعد المعرفة للتمكين الاقتصادي | TK PLUS",
+    page_icon=APP_ICON,
     layout="wide",
 )
 
