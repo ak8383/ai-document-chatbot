@@ -1,5 +1,6 @@
 from io import BytesIO
 from pathlib import Path
+import hashlib
 import re
 
 import faiss
@@ -8,6 +9,7 @@ import numpy as np
 import pytesseract
 import streamlit as st
 from groq import Groq
+from openai import OpenAI
 from PIL import Image
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
@@ -18,13 +20,9 @@ from sentence_transformers import SentenceTransformer
 # 1. STREAMLIT CONFIGURATION
 # ============================================================
 
-# Use the custom TK PLUS image as the browser favicon / app page icon.
-APP_ICON_PATH = Path(__file__).resolve().parent / "tkplus_app_icon.png"
-APP_ICON = Image.open(APP_ICON_PATH) if APP_ICON_PATH.is_file() else "📚"
-
 st.set_page_config(
-    page_title="مساعد المعرفة للتمكين الاقتصادي | TK PLUS",
-    page_icon=APP_ICON,
+    page_title="مساعد المعرفة للتمكين الاقتصادي",
+    page_icon="📚",
     layout="wide",
 )
 
@@ -134,6 +132,75 @@ def get_groq_client():
         return None
 
     return Groq(api_key=api_key)
+
+
+def get_openai_client():
+    """Return an OpenAI client for text-to-speech, if configured."""
+    try:
+        api_key = st.secrets["OPENAI_API_KEY"]
+    except Exception:
+        api_key = None
+
+    if not api_key:
+        return None
+
+    return OpenAI(api_key=api_key)
+
+
+def transcribe_audio(audio_file):
+    """Transcribe Arabic or English audio with Groq Whisper auto-detection."""
+    client = get_groq_client()
+    if client is None:
+        raise ValueError("لم يتم إعداد GROQ_API_KEY في Streamlit Secrets.")
+
+    audio_bytes = audio_file.getvalue()
+    if not audio_bytes:
+        raise ValueError("لم يتم استلام تسجيل صوتي صالح.")
+
+    transcription = client.audio.transcriptions.create(
+        file=(
+            getattr(audio_file, "name", "voice_question.wav"),
+            audio_bytes,
+            getattr(audio_file, "type", None) or "audio/wav",
+        ),
+        model="whisper-large-v3-turbo",
+        response_format="json",
+        prompt=(
+            "The recording may contain Arabic or English. "
+            "Transcribe the spoken words faithfully in their original language."
+        ),
+    )
+    return (getattr(transcription, "text", "") or "").strip()
+
+
+def synthesize_speech(answer):
+    """Generate spoken Arabic or English audio for an answer."""
+    client = get_openai_client()
+    if client is None:
+        raise ValueError(
+            "Voice replies require OPENAI_API_KEY. Add it to Streamlit Secrets."
+        )
+
+    if detect_question_language(answer) == "Arabic":
+        instructions = (
+            "Speak clearly and naturally in Modern Standard Arabic. "
+            "Use a warm, professional, measured tone suitable for a public-service "
+            "information assistant. Read numbers and dates clearly."
+        )
+    else:
+        instructions = (
+            "Speak clearly in English with a warm, professional, measured tone "
+            "suitable for a public-service information assistant."
+        )
+
+    audio_response = client.audio.speech.create(
+        model="gpt-4o-mini-tts",
+        voice="coral",
+        input=answer,
+        instructions=instructions,
+        response_format="mp3",
+    )
+    return audio_response.content
 
 
 # ============================================================
@@ -368,7 +435,7 @@ def retrieve_relevant_chunks(question, index, chunks, top_k=TOP_K):
 
 def detect_question_language(text):
     """Detect the dominant language in the current user question."""
-    arabic_count = len(re.findall(r"[\\u0600-\\u06FF]", text or ""))
+    arabic_count = len(re.findall(r"[\u0600-\u06FF]", text or ""))
     latin_count = len(re.findall(r"[A-Za-z]", text or ""))
     if arabic_count > 0 and arabic_count >= latin_count:
         return "Arabic"
@@ -478,6 +545,10 @@ if "processed_fingerprint" not in st.session_state:
     st.session_state.processed_fingerprint = None
 
 
+if "last_voice_recording_hash" not in st.session_state:
+    st.session_state.last_voice_recording_hash = None
+
+
 # ============================================================
 # 8. AUTOMATIC DOCUMENT LOADING FROM THE REPOSITORY
 # ============================================================
@@ -582,7 +653,7 @@ else:
 # ============================================================
 
 # ============================================================
-# 10. RAG CHAT INTERFACE
+# 10. RAG CHAT INTERFACE — TEXT + ARABIC/ENGLISH VOICE
 # ============================================================
 
 st.divider()
@@ -595,21 +666,32 @@ st.markdown(
       </div>
       <div>
         <div style="font-size:1.25rem;font-weight:800;color:#153b56;">محادثتك مع مساعد المعرفة</div>
-        <div style="font-size:.9rem;color:#64748b;">إجابات مستندة إلى مستندات البرنامج، بالعربية أو الإنجليزية</div>
+        <div style="font-size:.9rem;color:#64748b;">اكتب أو تحدث بالعربية أو الإنجليزية، واستمع إلى الإجابة</div>
       </div>
     </div>
     """,
     unsafe_allow_html=True,
 )
+
 chat_title_col, chat_action_col = st.columns([5, 1])
 with chat_title_col:
     st.subheader("ابدأ سؤالك")
 with chat_action_col:
     if st.button("محادثة جديدة", use_container_width=True):
         st.session_state.chat_history = []
+        st.session_state.last_voice_recording_hash = None
         st.rerun()
 
-st.caption("اكتب سؤالك بالعربية أو الإنجليزية. سيجيبك المساعد بلغة سؤالك، اعتمادًا على المستندات المتاحة.")
+st.caption(
+    "يمكنك كتابة سؤالك أو تسجيله صوتيًا. سيجيبك المساعد بلغة السؤال، "
+    "ويمكنه قراءة الإجابة بصوت مسموع."
+)
+
+voice_output_enabled = st.checkbox(
+    "قراءة الإجابات بصوت مسموع / Speak answers aloud",
+    value=True,
+    key="voice_output_enabled",
+)
 
 if st.session_state.faiss_index is None:
     st.info(
@@ -621,6 +703,9 @@ else:
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
 
+            if message.get("audio"):
+                st.audio(message["audio"], format="audio/mp3")
+
             if message.get("sources"):
                 with st.expander("المراجع المستخرجة من المستندات"):
                     for source in message["sources"]:
@@ -629,22 +714,53 @@ else:
                             f"(درجة الصلة: {source['score']:.3f})"
                         )
 
-    question = st.chat_input(
-        "اكتب سؤالك هنا... Ask your question..."
-    )
+    voice_col, text_col = st.columns([1, 2], gap="medium")
+    with voice_col:
+        audio_question = st.audio_input(
+            "🎙️ سجّل سؤالك / Record your question",
+            key="voice_question_input",
+        )
+    with text_col:
+        typed_question = st.chat_input(
+            "اكتب سؤالك هنا... Ask your question..."
+        )
+
+    question = None
+    question_origin = None
+
+    if typed_question and typed_question.strip():
+        question = typed_question.strip()
+        question_origin = "text"
+    elif audio_question is not None:
+        audio_bytes = audio_question.getvalue()
+        recording_hash = hashlib.sha256(audio_bytes).hexdigest()
+
+        if audio_bytes and recording_hash != st.session_state.last_voice_recording_hash:
+            st.session_state.last_voice_recording_hash = recording_hash
+            with st.spinner("جارٍ تحويل السؤال الصوتي إلى نص... / Transcribing audio..."):
+                try:
+                    question = transcribe_audio(audio_question)
+                    question_origin = "voice"
+                    if question:
+                        st.success("تم التعرف على السؤال الصوتي / Voice question recognized")
+                        st.caption(question)
+                    else:
+                        st.warning("لم نتمكن من التعرف على الكلام. حاول التسجيل مرة أخرى.")
+                except Exception as error:
+                    st.error(f"تعذر تحويل التسجيل إلى نص: {error}")
 
     if question:
         st.session_state.chat_history.append(
-            {"role": "user", "content": question}
+            {"role": "user", "content": question, "input_type": question_origin}
         )
 
         with st.chat_message("user"):
+            if question_origin == "voice":
+                st.caption("🎙️ سؤال صوتي / Voice question")
             st.markdown(question)
 
         with st.chat_message("assistant"):
-            with st.spinner(
-                "جارٍ البحث في المستندات وتجهيز الإجابة..."
-            ):
+            with st.spinner("جارٍ البحث في المستندات وتجهيز الإجابة..."):
                 try:
                     retrieved_chunks = retrieve_relevant_chunks(
                         question,
@@ -660,6 +776,18 @@ else:
 
                     st.markdown(answer)
 
+                    speech_bytes = None
+                    if voice_output_enabled:
+                        try:
+                            with st.spinner("جارٍ تجهيز الرد الصوتي... / Generating speech..."):
+                                speech_bytes = synthesize_speech(answer)
+                            st.audio(speech_bytes, format="audio/mp3")
+                        except Exception as speech_error:
+                            st.warning(
+                                "تم إنشاء الإجابة النصية، لكن تعذر إنشاء الصوت. "
+                                f"تحقق من OPENAI_API_KEY وإعدادات خدمة الصوت. التفاصيل: {speech_error}"
+                            )
+
                     with st.expander("المراجع المستخرجة من المستندات"):
                         for source in retrieved_chunks:
                             st.write(
@@ -674,6 +802,7 @@ else:
                             "role": "assistant",
                             "content": answer,
                             "sources": retrieved_chunks,
+                            "audio": speech_bytes,
                         }
                     )
 
@@ -681,10 +810,7 @@ else:
                     error_message = f"تعذر إعداد الإجابة: {error}"
                     st.error(error_message)
                     st.session_state.chat_history.append(
-                        {
-                            "role": "assistant",
-                            "content": error_message,
-                        }
+                        {"role": "assistant", "content": error_message}
                     )
 
 
