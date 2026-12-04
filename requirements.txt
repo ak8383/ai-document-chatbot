@@ -8,4 +8,4 @@ sentence-transformers
 faiss-cpu
 numpy
 openai>=1.60.0
-streamlit>=1.39.0
+
