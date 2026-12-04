@@ -47,6 +47,11 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# Display the TK PLUS / Ministry banner stored beside this Python file in GitHub.
+BANNER_PATH = Path(__file__).resolve().parent / "tkplus_banner.webp"
+if BANNER_PATH.is_file():
+    st.image(str(BANNER_PATH), use_container_width=True)
+
 st.title("🇪🇬 مساعد المعرفة للتمكين الاقتصادي")
 st.write(
     "منصة ذكية للإجابة عن استفساراتكم باللغة العربية أو الإنجليزية حول برنامج التمكين الاقتصادي، "
